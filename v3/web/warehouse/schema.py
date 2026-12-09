@@ -18,14 +18,15 @@ STATUS_COLUMNS = {
 }
 
 # Known open statuses for per-status Reporting API fetches.
-# Waves: non-Shipped statuses seen in Gateway preview 2026-11-19 (Created,
-# Released, Held). No broad unfiltered MaxRows pull (that 500'd in prod).
+# Waves: Created/Held are fetched for enrichment. Released is not pulled at
+# MaxRows=10000 (cap/500 in prod); live waves are derived from kept shipment
+# WaveIds after the ghost filter (Baruch Dec 9 2026).
 OPEN_STATUS_FETCH = {
     "shipments": ("Open", "Waved", "InProcess", "Loaded"),
     "loads": ("Open", "Waved", "InProcess", "Loaded"),
     "work": ("Open", "InProcess"),
     "clusters": ("Open", "Passed", "InProcess"),
-    "waves": ("Created", "Released", "Held"),
+    "waves": ("Created", "Held"),
 }
 
 # WaveStatus values observed in Gateway preview (company=achm, MaxRows=100).

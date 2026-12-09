@@ -1,3 +1,10 @@
+## 2026-12-09 WH dashboard ghost-row filter
+**What I had to decide:** How to drop F&O-replaced open shipments/loads without verified OrderNum filters, and how to handle Released waves hitting MaxRows 10000.
+**Options I considered:** OrderNum-per-order shipped pulls; DateFrom/DateTo shipped chunks; keep Released@10000; derive waves from kept shipment WaveIds.
+**What I chose:** Ghost rules Baruch validated (shipment created after UpdatedUtc on same OrderNum; load later-shipment or no kept LoadId; waves linked to kept shipments). Fetch Shipped peers in weekly DateFrom/DateTo chunks (~540d lookback, bisect when capped, short timeout). Skip unbounded Released wave fetch; derive/enrich waves from kept WaveIds. Tile note for hidden counts; if shipped-peer pull fails, keep unfiltered counts + warning (don’t break page). Work/clusters unchanged. Per-area isolation from 2026-11-19 kept.
+**Why:** IsDeleted stays 0 and LastSeenUtc equals last-changed; date-chunked Shipped peers avoid the 10000 cap without unverified OrderNum spam; Released@10000 already 500’d.
+**Status:** DECIDED
+
 ## 2026-11-19 WH dashboard: drop waves broad pull + isolate area failures
 **What I had to decide:** Keep the unfiltered waves MaxRows safety pull after it 500'd in prod wiping all tiles; keep all-or-nothing sample fallback vs per-area errors.
 **Options I considered:** Keep broad pull and only fix global catch; drop broad pull but keep all-or-nothing fallback; drop broad pull and isolate failures per area.

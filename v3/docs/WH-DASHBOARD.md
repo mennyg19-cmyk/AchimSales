@@ -72,15 +72,37 @@ with `X-API-Key`. Response shape:
 | Loads | `whs_load_table` | `LoadStatus` (by analogy) | Open, Waved, InProcess, Loaded |
 | Work | `whs_work_table` | `WorkStatus` (by analogy) | Open, InProcess |
 | Clusters | `whs_work_cluster_table` | `WorkClusterStatus` (by analogy) | Open, Passed, InProcess |
-| Waves | `whs_wave_table` | `WaveStatus` (by analogy) | Created, Released, Held |
+| Waves | `whs_wave_table` | `WaveStatus` (by analogy) | Created, Held (Released derived) |
 
 Wave statuses **seen** in Gateway preview 2026-11-19 (`company=achm`, MaxRows=100):
 `Created`, `Released`, `Held`, `Shipped`. Known set is recorded in
 `KNOWN_WAVE_STATUSES`. There is **no** unfiltered MaxRows pull for waves
-(that call 500'd in prod). Each known open status is fetched with
-`MaxRows=10000` like the other areas. Client re-filter still keeps any open
-(≠ Shipped) row the API returns under those status keys; any open status not
-in `KNOWN_WAVE_STATUSES` is shown as an **Unrecognized status values** warning.
+and **no** unbounded `Released` @ 10000 (cap/500 in prod). Created/Held are
+fetched for enrichment; the live wave list is **derived from WaveIds on kept
+shipments** after the ghost filter. Stubs fill any WaveId missing from the
+enrichment pull.
+
+### Ghost-row filter (Baruch, Dec 9 2026)
+
+Reporting snapshots keep F&O-replaced shipments/loads with `IsDeleted=0`.
+`LastSeenUtc` equals last-changed, so it cannot detect ghosts.
+
+1. **Shipments:** after open pulls, also fetch `ShipmentStatus=Shipped` peers in
+   `DateFrom`/`DateTo` weekly chunks (lookback ~540 days; split further when a
+   chunk returns `row_count >= 10000`; shorter timeout + retries). Hide a
+   not-shipped row when the same `OrderNum` has another shipment (any status)
+   whose created instant is later than this row’s `UpdatedUtc`. Do **not** use
+   “higher shipment number” or “order has a Shipped shipment” alone (hides real
+   partials such as `SID-00356003`).
+2. **Loads:** hide a not-shipped load when its `OrderNum` got a shipment created
+   after the load’s last-changed time, **or** no kept shipment points at that
+   `LoadId`.
+3. **Waves:** keep only WaveIds referenced by at least one kept shipment.
+4. **Work / clusters:** unchanged.
+
+Tiles show `N rows hidden (replaced in F&O)` when the filter removed rows. If
+the shipped-peer pull fails, open counts stay **unfiltered** and the tile shows
+a clear ghost-filter warning (page still loads; other areas stay isolated).
 
 Per tile the provider:
 
@@ -88,13 +110,15 @@ Per tile the provider:
 2. Merges and dedupes.
 3. Always re-filters client-side with the open-status rules below.
 4. Keeps only `Company` / `dataAreaId` = `achm` client-side.
-5. Waves: also keep `IsDeleted=0` (blank/`false` treated as active).
+5. Waves: also keep `IsDeleted=0` (blank/`false` treated as active), then apply
+   the ghost WaveId link filter / derivation.
 6. If any single call returns `row_count >= 10000`, shows a visible
    **Possibly truncated** warning.
 7. Caches the snapshot for ~5 minutes.
 8. **Per-area isolation:** if one area's fetches fail, that tile (and its
    drill-down) shows **Unavailable** with the error message. Other areas keep
-   live data. No silent sample rows in a failed live tile.
+   live data. No silent sample rows in a failed live tile. (Waves may still
+   recover as stubs when WaveIds exist on kept shipments.)
 9. **Global sample fallback** (SAMPLE DATA banner) only when every area fails,
    or when the provider is not configured at boot.
 
@@ -125,6 +149,7 @@ Due dates stay “coming soon”.
 - Filters / time / schema: `v3/web/warehouse/filters.py`, `timeutil.py`, `schema.py`
 - Sample provider: `v3/web/warehouse/sample.py`
 - Live provider: `v3/web/warehouse/reporting_api.py`
+- Ghost filters: `v3/web/warehouse/ghost.py`
 - Factory: `v3/web/warehouse/provider.py`
 - Blueprint: `v3/web/blueprints/wh_dashboard.py`
 - Client: `v3/web/reporting/http_client.py` (`ReportingApiClient`)
