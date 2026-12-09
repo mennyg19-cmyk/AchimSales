@@ -57,6 +57,19 @@
 </div>
 {% endif %}
 
+{% if ghost_filter_warning %}
+<div class="alert alert-warn" role="status">
+    <strong>Ghost filter.</strong>
+    {{ ghost_filter_warning }}
+</div>
+{% endif %}
+
+{% if hidden_count %}
+<div class="alert alert-warn" role="status">
+    {{ hidden_count }} rows hidden (replaced in F&amp;O).
+</div>
+{% endif %}
+
 <div class="wh-list-controls filter-bar filter-bar-row">
     <label class="filter-field">
         <span>Search</span>

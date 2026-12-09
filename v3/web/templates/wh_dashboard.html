@@ -72,6 +72,12 @@
             <span class="mini-flag">possibly truncated</span>
             {% endif %}
         </p>
+        {% if tile.hidden_count %}
+        <p class="wh-tile-note">{{ tile.hidden_count }} rows hidden (replaced in F&amp;O)</p>
+        {% endif %}
+        {% if tile.ghost_filter_warning %}
+        <p class="wh-tile-warn">{{ tile.ghost_filter_warning }}</p>
+        {% endif %}
         <ul class="wh-status-list">
             {% for status, count in tile.by_status.items() %}
             <li><span>{{ status }}</span><strong>{{ count }}</strong></li>

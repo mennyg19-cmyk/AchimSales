@@ -52,6 +52,8 @@ def _view_meta(prov) -> dict:
         meta = getter()
         meta.setdefault("unrecognized_statuses", {})
         meta.setdefault("area_errors", {})
+        meta.setdefault("hidden_counts", {})
+        meta.setdefault("ghost_filter_warnings", {})
         return meta
     return {
         "provider": "sample",
@@ -61,6 +63,8 @@ def _view_meta(prov) -> dict:
         "truncated_areas": [],
         "unrecognized_statuses": {},
         "area_errors": {},
+        "hidden_counts": {},
+        "ghost_filter_warnings": {},
     }
 
 
@@ -150,4 +154,6 @@ def wh_list(area: str):
         possibly_truncated=area in truncated_areas,
         truncated_areas=truncated_areas,
         unrecognized_statuses=(meta.get("unrecognized_statuses") or {}).get(area) or [],
+        hidden_count=int((meta.get("hidden_counts") or {}).get(area) or 0),
+        ghost_filter_warning=(meta.get("ghost_filter_warnings") or {}).get(area),
     )

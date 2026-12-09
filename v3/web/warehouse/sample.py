@@ -86,6 +86,8 @@ class SampleWarehouseProvider:
             "truncated_areas": [],
             "unrecognized_statuses": {},
             "area_errors": {},
+            "hidden_counts": {},
+            "ghost_filter_warnings": {},
         }
 
     def tile_summary(self) -> dict[str, Any]:
@@ -102,6 +104,8 @@ class SampleWarehouseProvider:
                 "possibly_truncated": False,
                 "unavailable": False,
                 "error_message": None,
+                "hidden_count": 0,
+                "ghost_filter_warning": None,
             })
         for key in PLACEHOLDER_AREAS:
             tiles.append({
@@ -114,6 +118,8 @@ class SampleWarehouseProvider:
                 "possibly_truncated": False,
                 "unavailable": False,
                 "error_message": None,
+                "hidden_count": 0,
+                "ghost_filter_warning": None,
             })
         return {
             "data_as_of": self.data_as_of(),

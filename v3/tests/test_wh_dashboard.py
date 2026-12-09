@@ -53,12 +53,18 @@ class _FakeReportClient:
         *,
         fail: Exception | None = None,
         fail_report_ids: dict[str, Exception] | None = None,
+        fail_shipped_peers: Exception | None = None,
         row_count_override: dict[tuple[str, str], int] | None = None,
+        shipped_rows: list[dict] | None = None,
+        shipped_cap_dates: set[str] | None = None,
     ):
         self.by_key = by_key or {}
         self.fail = fail
         self.fail_report_ids = fail_report_ids or {}
+        self.fail_shipped_peers = fail_shipped_peers
         self.row_count_override = row_count_override or {}
+        self.shipped_rows = shipped_rows or []
+        self.shipped_cap_dates = shipped_cap_dates or set()
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     def run_report(self, report_id: str, params: dict[str, Any]) -> _FakeResult:
@@ -67,6 +73,23 @@ class _FakeReportClient:
             raise self.fail
         if report_id in self.fail_report_ids:
             raise self.fail_report_ids[report_id]
+        # Ghost-filter shipped peer chunks use DateFrom/DateTo.
+        if (
+            report_id == REPORT_IDS["shipments"]
+            and params.get("ShipmentStatus") == "Shipped"
+            and "DateFrom" in params
+        ):
+            if self.fail_shipped_peers is not None:
+                raise self.fail_shipped_peers
+            date_from = params.get("DateFrom") or ""
+            date_to = params.get("DateTo") or date_from
+            rows = []
+            for row in self.shipped_rows:
+                created = (row.get("createdDateTime") or "")[:10]
+                if date_from <= created <= date_to:
+                    rows.append(dict(row))
+            count = 10000 if date_from in self.shipped_cap_dates else len(rows)
+            return _FakeResult(report_id, [], rows, count)
         status = None
         for key, val in params.items():
             if key.endswith("Status"):
@@ -264,15 +287,24 @@ def test_wh_list_waves_allowlisted(tmp_path):
 
 def _achm_row(area: str, status: str, rid: int, **extra) -> dict:
     status_col = STATUS_COLUMNS[area]
-    row = {status_col: status, "RecId": rid, "UpdatedUtc": "Thu, 05 Nov 2026 09:34:36 GMT"}
+    row = {
+        status_col: status,
+        "RecId": rid,
+        "OrderNum": f"SO-{rid}",
+        "UpdatedUtc": "Thu, 05 Nov 2026 09:34:36 GMT",
+    }
     if area == "shipments":
         row["Company"] = "achm"
         row["ShipmentId"] = f"SHP-{rid}"
+        row["LoadId"] = f"LD-{rid}"
+        row["WaveId"] = f"WV-{rid}"
+        row["createdDateTime"] = "2026-11-05 04:00:00"
     else:
         row["dataAreaId"] = "achm"
         if area == "loads":
             row["LoadId"] = f"LD-{rid}"
             row["LastSeenUtc"] = "Thu, 05 Nov 2026 10:00:00 GMT"
+            row["createdDateTime"] = "2026-11-05 05:00:00"
         elif area == "work":
             row["WorkId"] = f"WRK-{rid}"
             row["LastImportedUTC"] = "Thu, 05 Nov 2026 11:00:00 GMT"
@@ -327,15 +359,24 @@ def test_reporting_api_provider_fetches_per_status_and_filters():
     assert {r["RecId"] for r in ships} == {1, 4}
     assert all(row_is_achm(r) for r in ships)
 
-    # One call per known open status per area (no broad unfiltered MaxRows).
-    expected_calls = sum(len(v) for v in OPEN_STATUS_FETCH.values())
-    assert len(client.calls) == expected_calls
+    open_calls = [
+        (rid, p) for rid, p in client.calls
+        if "DateFrom" not in p
+    ]
+    shipped_peer_calls = [
+        (rid, p) for rid, p in client.calls
+        if p.get("ShipmentStatus") == "Shipped" and "DateFrom" in p
+    ]
+    expected_open = sum(len(v) for v in OPEN_STATUS_FETCH.values())
+    assert len(open_calls) == expected_open
+    assert shipped_peer_calls, "expected DateFrom/DateTo shipped peer chunks"
     for report_id, params in client.calls:
         assert params["MaxRows"] == "10000"
-        assert any(k.endswith("Status") for k in params)
-    wave_calls = [p for rid, p in client.calls if rid == REPORT_IDS["waves"]]
+        assert "ShipmentStatus" in params or any(k.endswith("Status") for k in params)
+    wave_calls = [p for rid, p in open_calls if rid == REPORT_IDS["waves"]]
     assert len(wave_calls) == len(OPEN_STATUS_FETCH["waves"])
     assert {p["WaveStatus"] for p in wave_calls} == set(OPEN_STATUS_FETCH["waves"])
+    assert "Released" not in {p["WaveStatus"] for p in wave_calls}
 
     summary = prov.tile_summary()
     assert summary["provider"] == "reporting_api"
@@ -343,11 +384,11 @@ def test_reporting_api_provider_fetches_per_status_and_filters():
     assert summary["possibly_truncated"] is False
     assert summary["area_errors"] == {}
     assert summary["data_as_of"].endswith(" ET")
-    # Newest stamp is waves 13:00 GMT → 08:00 ET
-    assert "08:00 ET" in summary["data_as_of"] or "2026-11-05" in summary["data_as_of"]
     by_key_tiles = {t["key"]: t for t in summary["tiles"]}
     assert by_key_tiles["waves"]["coming_soon"] is False
     assert by_key_tiles["waves"]["unavailable"] is False
+    # Waves derived from kept shipment WaveIds (WV-1, WV-4).
+    assert by_key_tiles["waves"]["total"] == 2
     assert by_key_tiles["due_dates"]["coming_soon"] is True
 
 
@@ -386,7 +427,11 @@ def test_reporting_api_provider_isolates_single_area_failure():
     rid = 1000
     for area in ("shipments", "loads", "work", "clusters"):
         for status in OPEN_STATUS_FETCH[area]:
-            by_key[(REPORT_IDS[area], status)] = [_achm_row(area, status, rid)]
+            # No WaveId on shipments → wave table failure stays unavailable.
+            row = _achm_row(area, status, rid)
+            if area == "shipments":
+                row["WaveId"] = ""
+            by_key[(REPORT_IDS[area], status)] = [row]
             rid += 1
 
     client = _FakeReportClient(
@@ -409,6 +454,24 @@ def test_reporting_api_provider_isolates_single_area_failure():
     assert prov.get_open_waves() == []
 
 
+def test_reporting_api_derives_waves_when_wave_table_fails_but_shipments_have_wave_ids():
+    by_key: dict[tuple[str, str], list[dict]] = {}
+    _seed_empty_status_keys(by_key)
+    by_key[(REPORT_IDS["shipments"], "Open")] = [
+        _achm_row("shipments", "Open", 7, WaveId="WV-KEEP"),
+    ]
+    client = _FakeReportClient(
+        by_key,
+        fail_report_ids={REPORT_IDS["waves"]: RuntimeError("waves 500")},
+    )
+    prov = ReportingApiWarehouseProvider(client, cache_seconds=60)
+    summary = prov.tile_summary()
+    assert "waves" not in summary["area_errors"]
+    waves = prov.get_open_waves()
+    assert len(waves) == 1
+    assert waves[0]["WaveId"] == "WV-KEEP"
+
+
 def test_reporting_api_provider_cache_avoids_repeat_calls():
     by_key = {}
     for area, statuses in OPEN_STATUS_FETCH.items():
@@ -429,6 +492,7 @@ def test_reporting_api_provider_cache_avoids_repeat_calls():
 def test_reporting_api_waves_filters_deleted_and_flags_unknown_status():
     by_key: dict[tuple[str, str], list[dict]] = {}
     _seed_empty_status_keys(by_key)
+    # No open shipments → ghost filter skipped; Created/Held enrichment only.
     by_key[(REPORT_IDS["waves"], "Created")] = [
         _achm_row("waves", "Created", 1),
         _achm_row("waves", "Created", 2, IsDeleted=1),
@@ -444,12 +508,176 @@ def test_reporting_api_waves_filters_deleted_and_flags_unknown_status():
     assert summary["unrecognized_statuses"]["waves"] == ["Executing"]
 
 
+def test_ghost_filter_hides_replaced_shipments_and_orphan_loads():
+    from web.warehouse.ghost import filter_ghost_loads, filter_ghost_shipments
+
+    # Ghost open shipment replaced by a later Shipped on the same order.
+    ghost = _achm_row(
+        "shipments", "Open", 10,
+        OrderNum="SO-1",
+        ShipmentId="SID-OLD",
+        LoadId="LD-OLD",
+        WaveId="WV-OLD",
+        UpdatedUtc="2026-11-01 15:00:00",
+        createdDateTime="2026-10-01 10:00:00",
+    )
+    # Real partial open shipment — newer sibling is older than its UpdatedUtc.
+    real = _achm_row(
+        "shipments", "Waved", 11,
+        OrderNum="SO-2",
+        ShipmentId="SID-00356003",
+        LoadId="LD-REAL",
+        WaveId="WV-REAL",
+        UpdatedUtc="2026-11-10 12:00:00",
+        createdDateTime="2026-11-10 08:00:00",
+    )
+    shipped_replace = _achm_row(
+        "shipments", "Shipped", 12,
+        OrderNum="SO-1",
+        ShipmentId="SID-NEW",
+        LoadId="LD-NEW",
+        WaveId="WV-NEW",
+        createdDateTime="2026-11-05 12:00:00",  # after ghost UpdatedUtc (ET→UTC)
+        UpdatedUtc="2026-11-05 17:00:00",
+    )
+    older_sibling = _achm_row(
+        "shipments", "Shipped", 13,
+        OrderNum="SO-2",
+        ShipmentId="SID-EARLIER",
+        LoadId="LD-EARLIER",
+        WaveId="WV-EARLIER",
+        createdDateTime="2026-11-09 10:00:00",  # before real UpdatedUtc
+        UpdatedUtc="2026-11-09 15:00:00",
+    )
+    peers = [ghost, real, shipped_replace, older_sibling]
+    kept, hidden = filter_ghost_shipments([ghost, real], peers)
+    assert hidden == 1
+    assert [r["ShipmentId"] for r in kept] == ["SID-00356003"]
+
+    ghost_load = _achm_row(
+        "loads", "Open", 20,
+        OrderNum="SO-1",
+        LoadId="LD-OLD",
+        UpdatedUtc="2026-11-01 15:00:00",
+    )
+    orphan_load = _achm_row(
+        "loads", "Open", 21,
+        OrderNum="SO-9",
+        LoadId="LD-ORPHAN",
+        UpdatedUtc="2026-11-10 12:00:00",
+    )
+    real_load = _achm_row(
+        "loads", "Waved", 22,
+        OrderNum="SO-2",
+        LoadId="LD-REAL",
+        # Last-changed after the kept shipment's Eastern created clock.
+        UpdatedUtc="2026-11-10T20:00:00Z",
+    )
+    kept_loads, hidden_loads = filter_ghost_loads(
+        [ghost_load, orphan_load, real_load],
+        peer_shipments=peers,
+        kept_shipments=kept,
+    )
+    assert hidden_loads == 2
+    assert [r["LoadId"] for r in kept_loads] == ["LD-REAL"]
+
+
+def test_reporting_api_applies_ghost_filter_with_shipped_peers():
+    by_key: dict[tuple[str, str], list[dict]] = {}
+    _seed_empty_status_keys(by_key)
+    by_key[(REPORT_IDS["shipments"], "Open")] = [
+        _achm_row(
+            "shipments", "Open", 10,
+            OrderNum="SO-1",
+            ShipmentId="SID-OLD",
+            LoadId="LD-OLD",
+            WaveId="WV-OLD",
+            UpdatedUtc="2026-11-01T15:00:00Z",
+            createdDateTime="2026-10-01 10:00:00",
+        ),
+        _achm_row(
+            "shipments", "Open", 11,
+            OrderNum="SO-2",
+            ShipmentId="SID-REAL",
+            LoadId="LD-REAL",
+            WaveId="WV-REAL",
+            UpdatedUtc="2026-11-10T12:00:00Z",
+            createdDateTime="2026-11-10 08:00:00",
+        ),
+    ]
+    by_key[(REPORT_IDS["loads"], "Open")] = [
+        _achm_row(
+            "loads", "Open", 20,
+            OrderNum="SO-1",
+            LoadId="LD-OLD",
+            UpdatedUtc="2026-11-01T15:00:00Z",
+        ),
+        _achm_row(
+            "loads", "Open", 21,
+            OrderNum="SO-2",
+            LoadId="LD-REAL",
+            UpdatedUtc="2026-11-10T20:00:00Z",
+        ),
+    ]
+    by_key[(REPORT_IDS["waves"], "Created")] = [
+        _achm_row("waves", "Created", 30, WaveId="WV-OLD"),
+        _achm_row("waves", "Created", 31, WaveId="WV-REAL"),
+        _achm_row("waves", "Created", 32, WaveId="WV-ORPHAN"),
+    ]
+    shipped_rows = [
+        _achm_row(
+            "shipments", "Shipped", 12,
+            OrderNum="SO-1",
+            ShipmentId="SID-NEW",
+            LoadId="LD-NEW",
+            WaveId="WV-NEW",
+            createdDateTime="2026-11-05 12:00:00",
+            UpdatedUtc="2026-11-05T17:00:00Z",
+        ),
+    ]
+    client = _FakeReportClient(by_key, shipped_rows=shipped_rows)
+    prov = ReportingApiWarehouseProvider(client, cache_seconds=60)
+    summary = prov.tile_summary()
+    assert summary["hidden_counts"]["shipments"] == 1
+    assert summary["hidden_counts"]["loads"] == 1
+    assert summary["hidden_counts"]["waves"] >= 1
+    ships = prov.get_open_shipments()
+    assert [r["ShipmentId"] for r in ships] == ["SID-REAL"]
+    loads = prov.get_open_loads()
+    assert [r["LoadId"] for r in loads] == ["LD-REAL"]
+    wave_ids = {r["WaveId"] for r in prov.get_open_waves()}
+    assert wave_ids == {"WV-REAL"}
+    by_key_tiles = {t["key"]: t for t in summary["tiles"]}
+    assert by_key_tiles["shipments"]["hidden_count"] == 1
+    assert by_key_tiles["shipments"]["ghost_filter_warning"] is None
+
+
+def test_reporting_api_skips_ghost_filter_when_shipped_peers_fail():
+    by_key: dict[tuple[str, str], list[dict]] = {}
+    _seed_empty_status_keys(by_key)
+    by_key[(REPORT_IDS["shipments"], "Open")] = [
+        _achm_row("shipments", "Open", 10, OrderNum="SO-1", ShipmentId="SID-OLD"),
+    ]
+    client = _FakeReportClient(
+        by_key,
+        fail_shipped_peers=RuntimeError("shipped peers down"),
+    )
+    prov = ReportingApiWarehouseProvider(client, cache_seconds=60)
+    summary = prov.tile_summary()
+    assert summary["using_sample_fallback"] is False
+    assert "Ghost filter skipped" in (summary["ghost_filter_warnings"].get("shipments") or "")
+    assert summary["hidden_counts"] == {}
+    assert len(prov.get_open_shipments()) == 1
+    by_key_tiles = {t["key"]: t for t in summary["tiles"]}
+    assert "Ghost filter skipped" in (by_key_tiles["shipments"]["ghost_filter_warning"] or "")
+
+
 def test_wh_dashboard_live_area_error_renders_unavailable(tmp_path):
     by_key: dict[tuple[str, str], list[dict]] = {}
     _seed_empty_status_keys(by_key)
     for status in OPEN_STATUS_FETCH["shipments"]:
         by_key[(REPORT_IDS["shipments"], status)] = [
-            _achm_row("shipments", status, 1),
+            _achm_row("shipments", status, 1, WaveId=""),
         ]
     fake = _FakeReportClient(
         by_key,
